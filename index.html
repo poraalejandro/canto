@@ -148,7 +148,7 @@ async function home(){
  const gpu='gpu' in navigator;
  app.innerHTML=`<div class="hero"><h2>Canta encima de tus canciones</h2><p class="lead" style="margin:0">Elige un archivo de tu móvil. La app separa la voz, saca la melodía y la letra, y te puntúa la afinación mientras cantas. Todo se procesa en tu teléfono.</p>${contour(Array.from({length:120},(_,i)=>62+5*Math.sin(i/9)+3*Math.sin(i/3.7)),400,70,'var(--mel)')}</div>
  <label class="btn">Añadir canción<input type="file" id="file" accept="audio/*,.flac,.mp3,.wav,.ogg,.oga,.opus,.m4a,.aac,.webm" hidden></label>
- <p class="lead" style="margin-top:10px">Formatos: FLAC, MP3, WAV, OGG, Opus, M4A/AAC y WebM. ${gpu?'Tu navegador tiene WebGPU: la separación irá por la GPU.':'Este navegador no tiene WebGPU: la separación irá por CPU y tardará más.'}</p>
+ <p class="lead" style="margin-top:10px">Formatos: FLAC, MP3, WAV, OGG, Opus, M4A/AAC y WebM. ${gpu?'La separación usa la CPU del móvil (4 núcleos).':'La separación usa la CPU del móvil.'}</p>
  <h3>Tus canciones</h3>${list.length?list.map(m=>`<button class="card song" data-id="${esc(m.id)}"><span><b>${esc(m.name)}</b><small>${mmss(m.dur)} · ${m.lyrics&&m.lyrics.length?'con letra':'sin letra'}</small></span>${contour(m.pitch,96,40,'var(--mel)')}</button>`).join(''):'<p class="lead">Aún no hay canciones. La primera vez se descarga el modelo de separación (unos 170 MB); después queda guardado.</p>'}`;
  $('#file').onchange=e=>{const f=e.target.files[0];if(f)processFile(f)};
  app.querySelectorAll('.song').forEach(b=>b.onclick=()=>{V={v:'song',id:b.dataset.id};render()});
@@ -169,9 +169,9 @@ async function processFile(file){
   let voc,inst;
   if(MOCK){st('mod','✓','modo prueba');st('sep','✓','modo prueba');voc=L.slice();inst=new Float32Array(L.length)}
   else{
-   const modes=('gpu' in navigator)&&localStorage.getItem('canto-gpu')!=='no'?['gpu','cpu']:['cpu'];
+   const modes=['cpu'];
    for(const mode of modes){
-    st('mod','…','');
+    st('mod','…',proc?'Listo':'Cargando el modelo e iniciando el motor (hasta 1–2 minutos)…');
     const p=await getProc(mode,i=>{const el=(performance.now()-t1)/1000,eta=i.progress>0?el/i.progress-el:0;st('sep','…',`${mode==='gpu'?'GPU':'CPU'} · bloque ${i.currentSegment} de ${i.totalSegments} · quedan ~${mmss(eta)}`,Math.round(i.progress*100))},(g,t)=>st('mod','…',`Descargando ${(g/1048576).toFixed(0)}${t?' de '+(t/1048576).toFixed(0):''} MB`,t?Math.round(g/t*100):null));
     st('mod','✓',mode==='gpu'?'Listo (GPU)':`Listo (CPU, ${self.crossOriginIsolated?Math.min(4,navigator.hardwareConcurrency||4):1} hilos)`);
     var t1=performance.now();st('sep','…','Empezando…',0);
