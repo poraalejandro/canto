@@ -126,7 +126,7 @@ async function getProc(mode,log,onDl){
  if(proc&&procMode===mode)return proc;
  if(proc){try{await proc.session.release()}catch(e){}proc=null}
  if(!ortMod){ortMod=await import(ORT+'ort.webgpu.min.mjs');ortMod.env.wasm.wasmPaths=ORT;
-  ortMod.env.wasm.numThreads=self.crossOriginIsolated?Math.min(4,navigator.hardwareConcurrency||4):1}
+  ortMod.env.wasm.numThreads=self.crossOriginIsolated?Math.min(4,navigator.hardwareConcurrency||4):1;ortMod.env.wasm.proxy=true}
  const {DemucsProcessor}=await import('https://cdn.jsdelivr.net/npm/demucs-web@1.0.2/src/index.js');
  const p=new DemucsProcessor({ort:ortMod,onProgress:i=>log(i)});
  const buf=await getModelBuffer(onDl);
@@ -157,10 +157,10 @@ async function home(){
 async function processFile(file){
  V={v:'proc'};setTop('Procesando',false);
  const S=[['dec','Leer el archivo'],['mod','Preparar el modelo de separación'],['sep','Separar la voz'],['mel','Sacar la melodía'],['sav','Guardar']];
- app.innerHTML=`<div class="card"><b>${esc(file.name)}</b></div><ul class="steps">${S.map(([k,t])=>`<li id="s-${k}"><span class="st">·</span><span>${t}<div class="d"></div></span></li>`).join('')}</ul><p class="note" style="margin-top:14px">No cierres esta pantalla. La pantalla puede apagarse, pero Chrome debe seguir abierto.</p>`;
+ app.innerHTML=`<div class="card"><b>${esc(file.name)}</b></div><ul class="steps">${S.map(([k,t])=>`<li id="s-${k}"><span class="st">·</span><span>${t}<div class="d"></div></span></li>`).join('')}</ul><p class="note" style="margin-top:14px" id="hb">Tiempo: 0:00</p><p class="note" style="margin-top:8px">No cierres esta pantalla. La pantalla puede apagarse, pero Chrome debe seguir abierto.</p>`;
  const st=(k,sym,d,pct)=>{const li=$('#s-'+k);li.querySelector('.st').textContent=sym;li.querySelector('.d').innerHTML=esc(d||'')+(pct!=null?`<div class="pbar"><i style="width:${pct}%"></i></div>`:'')};
  let wake=null;try{wake=await navigator.wakeLock.request('screen')}catch(e){}
- const T0=performance.now();
+ const T0=performance.now();const hb=setInterval(()=>{const e=$('#hb');if(e)e.textContent='Tiempo: '+mmss((performance.now()-T0)/1000)+' · si este contador avanza, la app sigue trabajando'},1000);
  try{
   st('dec','…','');
   const ac=new AudioContext({sampleRate:44100});const buf=await ac.decodeAudioData(await file.arrayBuffer());ac.close();
@@ -192,11 +192,12 @@ async function processFile(file){
   const id=Date.now().toString(36);
   await putAud(id+':inst',toI16(inst32));await putAud(id+':voc',toI16(voc22));
   await putMeta({id,name:file.name.replace(/\.[^.]+$/,''),dur,pitch,lyrics:[],added:Date.now(),secs:(performance.now()-T0)/1000});
-  st('sav','✓','Total: '+mmss((performance.now()-T0)/1000));
+  st('sav','✓','Total: '+mmss((performance.now()-T0)/1000));clearInterval(hb);
   try{wake&&wake.release()}catch(e){}
   app.insertAdjacentHTML('beforeend',`<button class="btn" id="go" style="margin-top:16px">Abrir la canción</button>`);
   $('#go').onclick=()=>{V={v:'song',id};render()};
  }catch(e){
+  clearInterval(hb);
   try{wake&&wake.release()}catch(_){}
   app.insertAdjacentHTML('beforeend',`<p class="note err" style="margin-top:14px">Error: ${esc(e&&e.message||e)}</p><button class="btn ghost" id="go">Volver</button>`);
   $('#go').onclick=()=>{V={v:'home'};render()};
