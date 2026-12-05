@@ -5,8 +5,8 @@
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="theme-color" content="#14111c">
 <title>Estudio de canto</title>
-<link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-<link href="https://fonts.googleapis.com/css2?family=Figtree:wght@400;600;800&display=swap" rel="stylesheet">
+<script>window.coi={coepCredentialless:()=>true}</script>
+<script src="coi-serviceworker.min.js"></script>
 <style>
 /* VOICE: a small home recording studio, focused and warm
 IDEA: a pitch lane like a studio monitor: the song's melody as a glowing line, your voice as dots riding it
@@ -15,7 +15,7 @@ COLOUR and TYPE: deep plum-black stage, magenta melody, amber voice, mint for hi
 LAYOUT: phone-first single column, max 640px, big controls */
 :root{color-scheme:dark;--bg:#14111c;--card:#1f1a2b;--line:#352d47;--ink:#f1ecf7;--mute:#a79fb8;--mel:#ff4fa3;--you:#ffb43c;--hit:#43e0a2;--bad:#ff6b6b}
 *{box-sizing:border-box;min-width:0}[hidden]{display:none!important}
-body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.5 Figtree,system-ui,sans-serif;overflow-x:clip}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.5 system-ui,-apple-system,Roboto,sans-serif;overflow-x:clip}
 button,select,input,textarea{font:inherit;color:inherit}
 button{cursor:pointer;border:0;background:none;-webkit-tap-highlight-color:transparent}
 button:focus-visible,select:focus-visible,input:focus-visible,textarea:focus-visible{outline:3px solid var(--mel);outline-offset:2px}
@@ -121,16 +121,20 @@ async function getModelBuffer(onp){
  const blob=new Blob(parts);if(cache){try{await cache.put(MODEL,new Response(blob))}catch(e){}}
  return blob.arrayBuffer();
 }
-async function getProc(log,onDl){
- if(proc)return proc;
- ortMod=await import(ORT+'ort.webgpu.min.mjs');ortMod.env.wasm.wasmPaths=ORT;ortMod.env.wasm.numThreads=1;
+let procMode=null;
+async function getProc(mode,log,onDl){
+ if(proc&&procMode===mode)return proc;
+ if(proc){try{await proc.session.release()}catch(e){}proc=null}
+ if(!ortMod){ortMod=await import(ORT+'ort.webgpu.min.mjs');ortMod.env.wasm.wasmPaths=ORT;
+  ortMod.env.wasm.numThreads=self.crossOriginIsolated?Math.min(4,navigator.hardwareConcurrency||4):1}
  const {DemucsProcessor}=await import('https://cdn.jsdelivr.net/npm/demucs-web@1.0.2/src/index.js');
  const p=new DemucsProcessor({ort:ortMod,onProgress:i=>log(i)});
  const buf=await getModelBuffer(onDl);
- const ep=('gpu' in navigator)?['webgpu','wasm']:['wasm'];
- p.sessionOptions={executionProviders:ep,graphOptimizationLevel:'basic'};
- await p.loadModel(buf);proc=p;return p;
+ p.sessionOptions={executionProviders:mode==='gpu'?['webgpu']:['wasm'],graphOptimizationLevel:'basic'};
+ await p.loadModel(buf);proc=p;procMode=mode;return p;
 }
+/* comprueba que voz + instrumental reconstruyen la canción y que no hay valores rotos */
+function sane(L,R,voc,inst){let e=0,r=0;for(let i=0;i<L.length;i+=7){const x=(L[i]+R[i])/2,y=voc[i]+inst[i];if(!Number.isFinite(y))return false;e+=x*x;r+=(x-y)*(x-y)}return e>0&&r/e<0.3}
 
 /* ---------- vistas ---------- */
 let V={v:'home'};
@@ -165,14 +169,22 @@ async function processFile(file){
   let voc,inst;
   if(MOCK){st('mod','✓','modo prueba');st('sep','✓','modo prueba');voc=L.slice();inst=new Float32Array(L.length)}
   else{
-   st('mod','…','');
-   const p=await getProc(i=>{const el=(performance.now()-t1)/1000,eta=i.progress>0?el/i.progress-el:0;st('sep','…',`Bloque ${i.currentSegment} de ${i.totalSegments} · quedan ~${mmss(eta)}`,Math.round(i.progress*100))},(g,t)=>st('mod','…',`Descargando ${(g/1048576).toFixed(0)}${t?' de '+(t/1048576).toFixed(0):''} MB`,t?Math.round(g/t*100):null));
-   st('mod','✓',('gpu' in navigator)?'Listo (WebGPU)':'Listo (CPU)');
-   var t1=performance.now();st('sep','…','Empezando…',0);
-   const r=await p.separate(L,R);const secs=(performance.now()-t1)/1000;
-   voc=new Float32Array(L.length);inst=new Float32Array(L.length);
-   for(let i=0;i<L.length;i++){voc[i]=(r.vocals.left[i]+r.vocals.right[i])/2;inst[i]=(r.drums.left[i]+r.drums.right[i]+r.bass.left[i]+r.bass.right[i]+r.other.left[i]+r.other.right[i])/2}
-   st('sep','✓',`Hecho en ${mmss(secs)} (${(secs/dur).toFixed(1)}× la duración)`);
+   const modes=('gpu' in navigator)&&localStorage.getItem('canto-gpu')!=='no'?['gpu','cpu']:['cpu'];
+   for(const mode of modes){
+    st('mod','…','');
+    const p=await getProc(mode,i=>{const el=(performance.now()-t1)/1000,eta=i.progress>0?el/i.progress-el:0;st('sep','…',`${mode==='gpu'?'GPU':'CPU'} · bloque ${i.currentSegment} de ${i.totalSegments} · quedan ~${mmss(eta)}`,Math.round(i.progress*100))},(g,t)=>st('mod','…',`Descargando ${(g/1048576).toFixed(0)}${t?' de '+(t/1048576).toFixed(0):''} MB`,t?Math.round(g/t*100):null));
+    st('mod','✓',mode==='gpu'?'Listo (GPU)':`Listo (CPU, ${self.crossOriginIsolated?Math.min(4,navigator.hardwareConcurrency||4):1} hilos)`);
+    var t1=performance.now();st('sep','…','Empezando…',0);
+    let r;try{r=await p.separate(L,R)}catch(e){if(mode==='gpu'){st('sep','…','La GPU falló; repitiendo con CPU…');continue}throw e}
+    const secs=(performance.now()-t1)/1000;
+    voc=new Float32Array(L.length);inst=new Float32Array(L.length);
+    for(let i=0;i<L.length;i++){voc[i]=(r.vocals.left[i]+r.vocals.right[i])/2;inst[i]=(r.drums.left[i]+r.drums.right[i]+r.bass.left[i]+r.bass.right[i]+r.other.left[i]+r.other.right[i])/2}
+    if(sane(L,R,voc,inst)){st('sep','✓',`Hecho con ${mode==='gpu'?'GPU':'CPU'} en ${mmss(secs)} (${(secs/dur).toFixed(1)}× la duración)`);break}
+    voc=null;inst=null;
+    if(mode==='gpu'){try{localStorage.setItem('canto-gpu','no')}catch(e){}st('sep','…','La GPU de este móvil da un resultado incorrecto; a partir de ahora se usará la CPU. Repitiendo…');continue}
+    throw new Error('La separación ha dado un resultado incorrecto. No se ha guardado nada.');
+   }
+   if(!voc)throw new Error('No se pudo separar la voz.');
   }
   st('mel','…','');const pitch=await melody(voc,44100);st('mel','✓',pitch.filter(x=>x!=null).length+' puntos de tono');
   st('sav','…','');
@@ -215,7 +227,7 @@ async function transcribe(m){
  const s=$('#txs'),btn=$('#tx');btn.disabled=true;
  try{
   s.textContent='Cargando el modelo de reconocimiento (unos 80–150 MB la primera vez)…';
-  if(!asr){const T=await import('https://cdn.jsdelivr.net/npm/@huggingface/transformers@4.3.2');const dev=('gpu' in navigator)?'webgpu':'wasm';
+  if(!asr){const T=await import('https://cdn.jsdelivr.net/npm/@huggingface/transformers@4.3.2');const dev='wasm';
    asr=await T.pipeline('automatic-speech-recognition','onnx-community/whisper-base',{device:dev,dtype:dev==='webgpu'?{encoder_model:'fp32',decoder_model_merged:'q4'}:'q8',progress_callback:p=>{if(p.status==='progress'&&p.total)s.textContent=`Descargando ${p.file}: ${Math.round(p.loaded/p.total*100)} %`}})}
   s.textContent='Escuchando la voz aislada… (puede tardar varios minutos)';
   const v=await getAud(m.id+':voc');const [v16]=await resample([toF32(v)],22050,16000);
