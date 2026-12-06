@@ -199,8 +199,8 @@ const clearJob=(job,n)=>tx('audio','readwrite',s=>{for(let k=0;k<n;k++)s.delete(
 /* ---------- vistas ---------- */
 let V={v:'home'};
 function setTop(t,b){$('#ttl').textContent=t;$('#back').hidden=!b}
-$('#back').onclick=()=>{stopPractice();V={v:'home'};render()};
-async function render(){if(V.v==='home')return home();if(V.v==='proc')return;if(V.v==='song')return song();if(V.v==='prac')return practice()}
+$('#back').onclick=()=>{stopPractice();V=(V.v==='prac'&&V.ex)||V.v==='range'?{v:'ex'}:{v:'home'};render()};
+async function render(){if(V.v==='home')return home();if(V.v==='proc')return;if(V.v==='song')return song();if(V.v==='prac')return practice();if(V.v==='ex')return exercises();if(V.v==='range')return rangeTest()}
 
 async function home(){
  setTop('Estudio de canto',false);
@@ -209,8 +209,10 @@ async function home(){
  app.innerHTML=`<div class="hero"><h2>Canta encima de tus canciones</h2><p class="lead" style="margin:0">Elige un archivo de tu móvil. La app separa la voz, saca la melodía y la letra, y te puntúa la afinación mientras cantas. Todo se procesa en tu teléfono.</p>${contour(Array.from({length:120},(_,i)=>62+5*Math.sin(i/9)+3*Math.sin(i/3.7)),400,70,'var(--mel)')}</div>
  <label class="btn">Añadir canciones<input type="file" id="file" multiple accept="audio/*,.flac,.mp3,.wav,.ogg,.oga,.opus,.m4a,.aac,.webm" hidden></label>
  <p class="lead" style="margin-top:10px">Formatos: FLAC, MP3, WAV, OGG, Opus, M4A/AAC y WebM. Puedes elegir varias a la vez y se procesarán en cola. Si el proceso se corta, vuelve a elegir el mismo archivo y seguirá donde lo dejó. Una vez cargada, la app funciona sin conexión con las canciones ya procesadas. ${gpu?'La separación usa la CPU del móvil (4 núcleos).':'La separación usa la CPU del móvil.'}</p>
+ <button class="btn ghost" id="exs" style="margin-top:10px">Ejercicios de voz</button>
  <h3>Tus canciones</h3>${list.length?list.map(m=>`<button class="card song" data-id="${esc(m.id)}"><span><b>${esc(m.name)}</b><small>${mmss(m.dur)} · ${m.lyrics&&m.lyrics.length?'con letra':'sin letra'}</small></span>${contour(m.pitch,96,40,'var(--mel)')}</button>`).join(''):'<p class="lead">Aún no hay canciones. La primera vez se descarga el modelo de separación (unos 170 MB); después queda guardado.</p>'}`;
  $('#file').onchange=e=>{const fs=[...e.target.files];if(fs.length)runQueue(fs)};
+ $('#exs').onclick=()=>{V={v:'ex'};render()};
  app.querySelectorAll('.song').forEach(b=>b.onclick=()=>{V={v:'song',id:b.dataset.id};render()});
 }
 
@@ -345,20 +347,90 @@ async function syncRaw(m){
  btn.disabled=false;btn.textContent='Sincronizar con la canción';
 }
 
+/* ---------- ejercicios de voz ---------- */
+const NN=['Do','Do#','Re','Re#','Mi','Fa','Fa#','Sol','Sol#','La','La#','Si'];
+const nname=n=>NN[((Math.round(n)%12)+12)%12]+(Math.floor(Math.round(n)/12)-1);
+const getRange=()=>{try{return JSON.parse(localStorage.getItem('canto-range'))}catch(e){return null}};
+const EX=[
+ {id:'sost',n:'Notas sostenidas',d:'Mantén cada nota 3 segundos sin que se mueva. Trabaja la estabilidad y el apoyo del aire.',pat:[0],len:3},
+ {id:'esc5',n:'Escala de cinco notas',d:'Do-Re-Mi-Fa-Sol-Fa-Mi-Re-Do, subiendo medio tono en cada repetición. El calentamiento clásico.',pat:[0,2,4,5,7,5,4,2,0],len:0.45},
+ {id:'arp',n:'Arpegio',d:'1-3-5-8-5-3-1. Saltos limpios y paso suave entre registros.',pat:[0,4,7,12,7,4,0],len:0.5},
+ {id:'oct',n:'Saltos de octava',d:'Nota, su octava y vuelta. Para afinar los saltos grandes.',pat:[0,12,0],len:0.9},
+ {id:'mayor',n:'Escala mayor completa',d:'Ocho notas arriba y abajo, sin perder la afinación al bajar.',pat:[0,2,4,5,7,9,11,12,11,9,7,5,4,2,0],len:0.4},
+ {id:'int',n:'Intervalos',d:'1-2-1-3-1-4-1-5: aprende a medir la distancia entre notas.',pat:[0,2,0,4,0,5,0,7],len:0.55},
+ {id:'eco',n:'Escucha y repite',d:'La app toca una frase corta y luego la cantas tú sin ayuda. Entrena el oído.',eco:1,len:0.55}
+];
+async function synth(dur,notes,kind){
+ const sr=32000,oc=new OfflineAudioContext(1,Math.ceil((dur+0.5)*sr),sr),out=oc.createGain();out.gain.value=0.5;out.connect(oc.destination);
+ for(const n of notes){const f=440*2**((n.m-69)/12),g=oc.createGain(),t=n.t,d=n.d,v=n.v||0.5;
+  g.gain.setValueAtTime(0,t);g.gain.linearRampToValueAtTime(v,t+0.02);g.gain.exponentialRampToValueAtTime(v*(kind==='voz'?0.8:0.35),t+0.25);g.gain.setValueAtTime(v*(kind==='voz'?0.8:0.35),t+Math.max(0.03,d-0.08));g.gain.linearRampToValueAtTime(0,t+d);g.connect(out);
+  const a=oc.createOscillator(),b=oc.createOscillator(),bg=oc.createGain();a.type=kind==='voz'?'sine':'triangle';b.type='sine';a.frequency.value=f;b.frequency.value=f*2;bg.gain.value=kind==='voz'?0.15:0.3;
+  a.connect(g);b.connect(bg).connect(g);a.start(t);b.start(t);a.stop(t+d+0.05);b.stop(t+d+0.05)}
+ return (await oc.startRendering()).getChannelData(0);
+}
+async function buildEx(ex,R){
+ const lo=R.lo,hi=R.hi,ev=[],cue=[],gui=[],ly=[];let t=0.5;
+ let roots=[];
+ if(ex.id==='sost'){const mid=Math.round((lo+hi)/2);roots=[lo+3,mid-2,mid,mid+2,hi-3].filter((x,i,a)=>x>=lo&&x<=hi&&a.indexOf(x)===i)}
+ else{const span=ex.eco?7:Math.max(...ex.pat);for(let r=lo+1;r+span<=hi-1&&roots.length<7;r++)roots.push(r);if(!roots.length)roots=[lo]}
+ roots.forEach((r,i)=>{
+  const pat=ex.eco?[0,...Array.from({length:3},()=>[0,2,4,5,7][Math.floor(Math.random()*5)])]:ex.pat;
+  ly.push({t,x:`${ex.eco?'Escucha':'Repetición '+(i+1)+' de '+roots.length} · ${nname(r)}`});
+  cue.push({t,m:r,d:0.8,v:0.5},{t,m:r+4,d:0.8,v:0.35},{t,m:r+7,d:0.8,v:0.35});t+=1.1;
+  if(ex.eco){pat.forEach(s=>{gui.push({t,m:r+s,d:ex.len*0.95});t+=ex.len});t+=0.5;ly.push({t,x:'Tu turno'})}
+  pat.forEach(s=>{ev.push({t,m:r+s,d:ex.len});if(!ex.eco)gui.push({t,m:r+s,d:ex.len*0.95});t+=ex.len});
+  t+=0.7;
+ });
+ const dur=t+0.3,pitch=new Array(Math.ceil(dur*50)).fill(null);
+ ev.forEach(e=>{for(let k=Math.round((e.t+0.06)*50);k<Math.round((e.t+e.d-0.04)*50);k++)pitch[k]=e.m});
+ const [inst,voc]=await Promise.all([synth(dur,cue,'inst'),synth(dur,gui,'voz')]);
+ return{id:'ex:'+ex.id,name:ex.n,dur,pitch,lyrics:ly,semi:0,gen:{inst,voc,sr:32000}};
+}
+function exercises(){
+ setTop('Ejercicios de voz',true);const R=getRange();
+ app.innerHTML=`<div class="hero"><h2>Ejercicios de voz</h2><p class="lead" style="margin:0">${R?`Tu rango: <b>${nname(R.lo)}</b> a <b>${nname(R.hi)}</b>. Los ejercicios se ajustan a él y suben medio tono en cada repetición.`:'Mide primero tu rango para que los ejercicios queden en notas cómodas para ti.'}</p></div>
+ <button class="btn ${R?'ghost':''}" id="rg">${R?'Volver a medir mi rango':'Medir mi rango vocal'}</button>
+ ${EX.map(e=>`<div class="card" style="margin-top:10px"><b>${e.n}</b><p class="lead" style="margin:4px 0 10px">${e.d}</p><button class="btn ghost" data-ex="${e.id}" ${R?'':'disabled'} style="min-height:46px">Empezar</button></div>`).join('')}
+ <p class="note">Calienta siempre con volumen suave y sin forzar. Si notas molestia o ronquera, para y descansa la voz.</p>`;
+ $('#rg').onclick=()=>{V={v:'range'};render()};
+ app.querySelectorAll('[data-ex]').forEach(b=>b.onclick=async()=>{b.textContent='Preparando…';b.disabled=true;const m=await buildEx(EX.find(e=>e.id===b.dataset.ex),getRange());V={v:'prac',ex:m};render()});
+}
+async function rangeTest(){
+ setTop('Tu rango vocal',true);const R=getRange()||{};
+ app.innerHTML=`<p class="lead">Canta una «aaa» cómoda, sin forzar, y mantenla hasta que acabe la cuenta. Primero la nota más grave que te salga limpia y luego la más aguda.</p>
+ <div class="card" style="text-align:center"><div style="font-size:44px;font-weight:800" id="now">–</div><div class="lead" id="rs" style="margin:4px 0 0">Pulsa un botón para empezar</div></div>
+ <div class="ctl"><button class="btn ghost" id="rlo">Nota grave${R.lo?': '+nname(R.lo):''}</button><button class="btn ghost" id="rhi">Nota aguda${R.hi?': '+nname(R.hi):''}</button></div>
+ <h3>¿Sin micro a mano?</h3><div class="ctl"><button class="btn ghost" id="dm">Rango típico de hombre</button><button class="btn ghost" id="df">Rango típico de mujer</button></div>
+ <button class="btn" id="ok" style="margin-top:16px">Guardar y ver los ejercicios</button>`;
+ const cur={...R};
+ const rec=async k=>{let ac,stream;try{ac=new AudioContext();stream=await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:false,noiseSuppression:false,autoGainControl:false}})}catch(e){$('#rs').textContent='Sin permiso de micrófono';return}
+  const an=ac.createAnalyser();an.fftSize=2048;ac.createMediaStreamSource(stream).connect(an);const D=await pitchy(),det=D.forFloat32Array(2048),buf=new Float32Array(2048),vals=[];const t0=performance.now();
+  await new Promise(ok=>{const f=()=>{an.getFloatTimeDomainData(buf);const[fq,c]=det.findPitch(buf,ac.sampleRate);const el=(performance.now()-t0)/1000;
+   if(c>0.85&&fq>55&&fq<1400){const v=69+12*Math.log2(fq/440);vals.push(v);$('#now').textContent=nname(v)}
+   $('#rs').textContent=`Mantén la nota… ${Math.max(0,4-el).toFixed(0)}`;if(el>=4)ok();else requestAnimationFrame(f)};f()});
+  stream.getTracks().forEach(t=>t.stop());ac.close();
+  if(vals.length<20){$('#rs').textContent='No te he oído bien. Prueba otra vez, un poco más fuerte.';return}
+  const s=vals.sort((a,b)=>a-b),v=Math.round(s[s.length>>1]);cur[k]=v;$('#r'+k).textContent=(k==='lo'?'Nota grave: ':'Nota aguda: ')+nname(v);$('#rs').textContent='Anotado: '+nname(v)};
+ $('#rlo').onclick=()=>rec('lo');$('#rhi').onclick=()=>rec('hi');
+ $('#dm').onclick=()=>{cur.lo=48;cur.hi=67;$('#rs').textContent='Rango típico de hombre: Do3 a Sol4'};
+ $('#df').onclick=()=>{cur.lo=57;cur.hi=76;$('#rs').textContent='Rango típico de mujer: La3 a Mi5'};
+ $('#ok').onclick=()=>{if(!(cur.lo&&cur.hi)){$('#rs').textContent='Falta la nota grave o la aguda';return}if(cur.hi-cur.lo<7){$('#rs').textContent='Entre las dos notas debe haber al menos 7 semitonos. Repite alguna';return}localStorage.setItem('canto-range',JSON.stringify({lo:cur.lo,hi:cur.hi}));V={v:'ex'};render()};
+}
+
 /* ---------- práctica ---------- */
 let P=null;
 function stopPractice(){if(!P)return;cancelAnimationFrame(P.raf);try{P.src&&P.src.stop()}catch(e){}try{P.stream&&P.stream.getTracks().forEach(t=>t.stop())}catch(e){}try{P.ac.close()}catch(e){}P=null}
 async function practice(){
- const m=await getMeta(V.id);setTop(m.name,true);
- if((m.pv||1)<2){V={v:'song',id:m.id};return render()}
+ const m=V.ex||await getMeta(V.id);setTop(m.name,true);
+ if(!m.gen&&(m.pv||1)<2){V={v:'song',id:m.id};return render()}
  const saved=JSON.parse(localStorage.getItem('canto-set')||'{}');
  app.innerHTML=`<div class="stage"><canvas id="cv"></canvas></div><div class="lyr" id="lyr"></div>
  <div class="score"><span>Afinación <b id="sc">–</b></span><span id="tm">0:00 / ${mmss(m.dur)}</span></div>
  <button class="btn" id="play" style="margin-top:12px">Empezar</button>
- <div class="ctl"><label>Instrumental<input type="range" id="gi" min="0" max="1" step="0.05" value="${saved.gi??0.9}"></label><label>Voz guía<input type="range" id="gv" min="0" max="1" step="0.05" value="${saved.gv??0.3}"></label>
+ <div class="ctl"><label>${m.gen?'Acordes de referencia':'Instrumental'}<input type="range" id="gi" min="0" max="1" step="0.05" value="${saved.gi??0.9}"></label><label>Voz guía<input type="range" id="gv" min="0" max="1" step="0.05" value="${saved.gv??0.3}"></label>
  <label>Empezar en<input type="range" id="pos" min="0" max="${Math.floor(m.dur)}" step="1" value="0"></label><label>Retardo del micro: <span id="lagv">${saved.lag??120} ms</span><input type="range" id="lag" min="0" max="400" step="10" value="${saved.lag??120}"></label></div>
  <div class="ctl"><button class="btn ghost" id="la">Inicio del bucle</button><button class="btn ghost" id="lb">Fin del bucle</button></div><button class="btn ghost" id="lx" style="margin-top:10px" hidden>Quitar bucle</button>
- <div class="row" style="margin-top:10px"><span>Tono de la canción</span><select id="semi" aria-label="Tono">${[-6,-5,-4,-3,-2,-1,0,1,2,3,4,5,6].map(s=>`<option value="${s}" ${s===(m.semi||0)?'selected':''}>${s>0?'+'+s:s===0?'Original':s} ${s?'semitonos':''}</option>`).join('')}</select></div>
+ ${m.gen?'':`<div class="row" style="margin-top:10px"><span>Tono de la canción</span><select id="semi" aria-label="Tono">${[-6,-5,-4,-3,-2,-1,0,1,2,3,4,5,6].map(s=>`<option value="${s}" ${s===(m.semi||0)?'selected':''}>${s>0?'+'+s:s===0?'Original':s} ${s?'semitonos':''}</option>`).join('')}</select></div>`}
  <button class="btn ghost" id="cal" style="margin-top:10px">Calibrar el retardo</button>
  <label class="chk"><input type="checkbox" id="oct" ${saved.oct!==false?'checked':''}> Ignorar la octava (para cantar canciones de otro registro)</label>
  <p class="note">Usa auriculares con cable: si el micro oye la canción, la puntuación se estropea. Con Bluetooth, sube el retardo hasta que tus puntos encajen con la línea.</p>`;
@@ -367,7 +439,7 @@ async function practice(){
  $('#lag').oninput=()=>{$('#lagv').textContent=$('#lag').value+' ms';keep()};$('#oct').onchange=keep;
  $('#play').onclick=async()=>{if(P&&P.on){pause();return}await play(m,+$('#pos').value)};
  drawStatic(m);
- $('#semi').onchange=()=>setSemi(m,+$('#semi').value);$('#la').onclick=()=>setLoop('a',m);$('#lb').onclick=()=>setLoop('b',m);$('#lx').onclick=()=>{LP=null;loopUI()};$('#cal').onclick=()=>calibrate(m);LP=null;loopUI();
+ if($('#semi'))$('#semi').onchange=()=>setSemi(m,+$('#semi').value);$('#la').onclick=()=>setLoop('a',m);$('#lb').onclick=()=>setLoop('b',m);$('#lx').onclick=()=>{LP=null;loopUI()};$('#cal').onclick=()=>calibrate(m);LP=null;loopUI();
 }
 let LP=null;
 async function setSemi(m,s){
@@ -404,7 +476,7 @@ async function play(m,from){
  if(!P){
   const ac=new AudioContext();let stream;
   try{stream=await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:false,noiseSuppression:false,autoGainControl:false}})}catch(e){$('#lyr').innerHTML='<span class="err">Sin permiso de micrófono. Actívalo en el candado de la barra de direcciones.</span>';ac.close();return}
-  $('#lyr').textContent='Preparando las pistas…';const [ti,tv]=await Promise.all([getTrack(m.id+':inst',32000),getTrack(m.id+':voc',22050)]);
+  $('#lyr').textContent='Preparando las pistas…';const [ti,tv]=m.gen?[{f32:m.gen.inst,sr:m.gen.sr},{f32:m.gen.voc,sr:m.gen.sr}]:await Promise.all([getTrack(m.id+':inst',32000),getTrack(m.id+':voc',22050)]);
   const semi=m.semi||0,bi=mkBuf(ac,await shiftPitch(ti.f32,semi),ti.sr),bv=mkBuf(ac,await shiftPitch(tv.f32,semi),tv.sr);$('#lyr').textContent='';
   const gi=ac.createGain(),gv=ac.createGain();gi.gain.value=+$('#gi').value;gv.gain.value=+$('#gv').value;gi.connect(ac.destination);gv.connect(ac.destination);
   const an=ac.createAnalyser();an.fftSize=2048;ac.createMediaStreamSource(stream).connect(an);
@@ -423,7 +495,7 @@ function finish(){const s=P.tot?Math.round(P.hits/P.tot*100):0;$('#lyr').innerHT
 function report(){
  const m=P.m,rows=P.sec.map((S,k)=>S&&S.n>25?{k,p:Math.round(S.h/S.n*100),c:S.dn?Math.round(S.d/S.dn):0}:null).filter(Boolean);
  const old=$('#rep');if(old)old.remove();if(!rows.length)return;
- let sug='';if(P.raw.length>300){const md=a=>{const s=[...a].sort((x,y)=>x-y);return s[s.length>>1]};const sv=m.pitch.filter(x=>x!=null);
+ let sug='';if(!m.gen&&P.raw.length>300){const md=a=>{const s=[...a].sort((x,y)=>x-y);return s[s.length>>1]};const sv=m.pitch.filter(x=>x!=null);
   let d=Math.round(md(P.raw)-(md(sv)+(m.semi||0)));d=((d%12)+18)%12-6;const tgt=Math.max(-6,Math.min(6,(m.semi||0)+d));
   if(Math.abs(d)>=2&&tgt!==(m.semi||0))sug=`<p class="note" style="margin-top:8px">Tu voz se mueve, de media, ${Math.abs(d)} semitonos ${d>0?'por encima':'por debajo'} de la melodía (sin contar octavas). Prueba el tono ${tgt>0?'+'+tgt:tgt}.</p>`}
  const worst=[...rows].sort((a,b)=>a.p-b.p).slice(0,3).map(r=>r.k);
