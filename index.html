@@ -97,13 +97,22 @@ const toI16=f=>{const o=new Int16Array(f.length);for(let i=0;i<f.length;i++){con
 const toF32=a=>{const o=new Float32Array(a.length);for(let i=0;i<a.length;i++)o[i]=a[i]/32767;return o};
 let PD=null;async function pitchy(){if(!PD)PD=(await import('https://cdn.jsdelivr.net/npm/pitchy@4.1.0/+esm')).PitchDetector;return PD}
 async function melody(mono,sr){
- const P=await pitchy(),N=2048,det=P.forFloat32Array(N),hop=Math.round(sr/50),out=[];
- for(let i=0;i+N<=mono.length;i+=hop){
-  const fr=mono.subarray(i,i+N);let e=0;for(let j=0;j<N;j+=4)e+=fr[j]*fr[j];
-  if(e/(N/4)<1e-4){out.push(null);continue}
-  const[f,c]=det.findPitch(fr,sr);out.push(c>0.88&&f>65&&f<1100?+(69+12*Math.log2(f/440)).toFixed(2):null);
- }
- return out.map((v,i)=>{if(v==null)return null;const w=out.slice(Math.max(0,i-2),i+3).filter(x=>x!=null).sort((a,b)=>a-b);return w[w.length>>1]});
+ const P=await pitchy(),N=2048,det=P.forFloat32Array(N),hop=Math.round(sr/50),raw=[],en=[];
+ for(let i=0;i+N<=mono.length;i+=hop){const fr=mono.subarray(i,i+N);let e=0;for(let j=0;j<N;j+=4)e+=fr[j]*fr[j];e/=N/4;en.push(e);
+  const[f,c]=det.findPitch(fr,sr);raw.push(c>0.72&&f>65&&f<1100?69+12*Math.log2(f/440):null)}
+ /* umbral de volumen relativo a la canción: quita el ruido residual de la separación */
+ const se=en.filter(x=>x>1e-7).sort((a,b)=>a-b),gate=se.length?Math.max(1e-6,se[Math.floor(se.length*0.5)]*0.05):1e-5;
+ let p=raw.map((v,i)=>en[i]<gate?null:v);
+ /* corrige saltos de octava respecto a los vecinos */
+ p=p.map((v,i)=>{if(v==null)return v;const w=p.slice(Math.max(0,i-7),i+8).filter(x=>x!=null).sort((a,b)=>a-b);const m=w[w.length>>1];if(Math.abs(v-m-12)<1.5)return v-12;if(Math.abs(v-m+12)<1.5)return v+12;return v});
+ /* mediana de 5 */
+ p=p.map((v,i)=>{if(v==null)return v;const w=p.slice(Math.max(0,i-2),i+3).filter(x=>x!=null).sort((a,b)=>a-b);return w[w.length>>1]});
+ /* quita islas de menos de 100 ms */
+ for(let i=0;i<p.length;){if(p[i]==null){i++;continue}let j=i;while(j<p.length&&p[j]!=null)j++;if(j-i<5)for(let k=i;k<j;k++)p[k]=null;i=j}
+ /* rellena huecos de hasta 200 ms entre notas parecidas */
+ for(let i=1;i<p.length;){if(p[i]!=null||p[i-1]==null){i++;continue}let j=i;while(j<p.length&&p[j]==null)j++;
+  if(j<p.length&&j-i<=10&&Math.abs(p[j]-p[i-1])<3){const a=p[i-1],b=p[j];for(let k=i;k<j;k++)p[k]=a+(b-a)*(k-i+1)/(j-i+1)}i=j}
+ return p.map(v=>v==null?null:+v.toFixed(2));
 }
 function contour(p,w,h,col){const v=p.filter(x=>x!=null);if(!v.length)return '';const lo=Math.min(...v),hi=Math.max(...v)+0.01,step=Math.max(1,Math.floor(p.length/300));let d='',pen=0;
  for(let i=0;i<p.length;i+=step){const m=p[i];if(m==null){pen=0;continue}const x=(i/p.length*w).toFixed(1),y=(h-2-(m-lo)/(hi-lo)*(h-4)).toFixed(1);d+=(pen?'L':'M')+x+' '+y;pen=1}
@@ -191,7 +200,7 @@ async function processFile(file){
   const [inst32]=await resample([inst],44100,32000),[voc22]=await resample([voc],44100,22050);
   const id=Date.now().toString(36);
   await putAud(id+':inst',toI16(inst32));await putAud(id+':voc',toI16(voc22));
-  await putMeta({id,name:file.name.replace(/\.[^.]+$/,''),dur,pitch,lyrics:[],added:Date.now(),secs:(performance.now()-T0)/1000});
+  await putMeta({id,pv:2,name:file.name.replace(/\.[^.]+$/,''),dur,pitch,lyrics:[],added:Date.now(),secs:(performance.now()-T0)/1000});
   st('sav','✓','Total: '+mmss((performance.now()-T0)/1000));clearInterval(hb);
   try{wake&&wake.release()}catch(e){}
   app.insertAdjacentHTML('beforeend',`<button class="btn" id="go" style="margin-top:16px">Abrir la canción</button>`);
@@ -207,6 +216,7 @@ async function processFile(file){
 async function song(){
  const m=await getMeta(V.id);if(!m){V={v:'home'};return render()}
  setTop(m.name,true);
+ if((m.pv||1)<2){app.innerHTML='<p class="lead">Mejorando la melodía de esta canción…</p>';const v=await getAud(m.id+':voc');if(v){m.pitch=await melody(toF32(v),22050);m.pv=2;delete m._r;await putMeta(m)}}
  const ly=(m.lyrics||[]).map(c=>mmss(c.t)+' | '+c.x).join('\n');
  app.innerHTML=`<div class="hero"><h2>${esc(m.name)}</h2><p class="lead" style="margin:0">${mmss(m.dur)} · procesada en ${mmss(m.secs||0)}</p>${contour(m.pitch,400,70,'var(--mel)')}</div>
  <button class="btn" id="prac">Practicar</button>
@@ -245,6 +255,7 @@ let P=null;
 function stopPractice(){if(!P)return;cancelAnimationFrame(P.raf);try{P.src&&P.src.stop()}catch(e){}try{P.stream&&P.stream.getTracks().forEach(t=>t.stop())}catch(e){}try{P.ac.close()}catch(e){}P=null}
 async function practice(){
  const m=await getMeta(V.id);setTop(m.name,true);
+ if((m.pv||1)<2){V={v:'song',id:m.id};return render()}
  const saved=JSON.parse(localStorage.getItem('canto-set')||'{}');
  app.innerHTML=`<div class="stage"><canvas id="cv"></canvas></div><div class="lyr" id="lyr"></div>
  <div class="score"><span>Afinación <b id="sc">–</b></span><span id="tm">0:00 / ${mmss(m.dur)}</span></div>
@@ -292,13 +303,13 @@ function draw(m,now,you){
  for(let t=now-span*0.3;t<now+span*0.7;t+=0.02){const v=tAt(m,t);if(v==null){pen=0;continue}const x=X(t),y=Y(v);pen?g.lineTo(x,y):g.moveTo(x,y);pen=1}
  g.stroke();g.shadowBlur=0;
  g.strokeStyle='rgba(255,255,255,.35)';g.lineWidth=1;g.beginPath();g.moveTo(x0,0);g.lineTo(x0,H);g.stroke();
- for(const p of you){if(p.t<now-span*0.3)continue;g.fillStyle=p.h?'#43e0a2':'#ffb43c';g.beginPath();g.arc(X(p.t),Y(p.v),3.5,0,7);g.fill()}
+ g.lineWidth=4;let q=null;for(const p of you){if(p.t<now-span*0.3){q=null;continue}const c=p.h?'#43e0a2':'#ffb43c';if(q&&p.t-q.t<0.12&&Math.abs(p.v-q.v)<2){g.strokeStyle=c;g.beginPath();g.moveTo(X(q.t),Y(q.v));g.lineTo(X(p.t),Y(p.v));g.stroke()}else{g.fillStyle=c;g.beginPath();g.arc(X(p.t),Y(p.v),2.5,0,7);g.fill()}q=p}
 }
 function loop(){
  if(!P)return;const m=P.m,now=P.now();
  P.an.getFloatTimeDomainData(P.buf);let e=0;for(let i=0;i<2048;i+=8)e+=P.buf[i]*P.buf[i];
  const lag=+$('#lag').value/1000,tt=now-lag;
- if(P.on&&e/256>2e-5){const[f,c]=P.det.findPitch(P.buf,P.ac.sampleRate);if(c>0.85&&f>60&&f<1200){let v=69+12*Math.log2(f/440);const tg=tAt(m,tt);let h=false;
+ if(P.on&&e/256>8e-6){const[f,c]=P.det.findPitch(P.buf,P.ac.sampleRate);if(c>0.75&&f>60&&f<1200){let v=69+12*Math.log2(f/440);P.sm=(P.sm||[]).concat(v).slice(-3);v=[...P.sm].sort((a,b)=>a-b)[P.sm.length>>1];const tg=tAt(m,tt);let h=false;
    if(tg!=null){let d=(v-tg)*100;if($('#oct').checked){d=((d%1200)+1800)%1200-600;v=tg+d/100}h=Math.abs(d)<50}
    P.you.push({t:tt,v,h});if(P.you.length>2000)P.you.splice(0,500)}}
  if(P.on){const tg=tAt(m,tt);if(tg!=null){P.tot++;const last=P.you[P.you.length-1];if(last&&last.t===tt&&last.h)P.hits++}}
