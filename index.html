@@ -143,7 +143,21 @@ async function getProc(mode,log,onDl){
  await p.loadModel(buf);proc=p;procMode=mode;return p;
 }
 /* comprueba que voz + instrumental reconstruyen la canción y que no hay valores rotos */
-function sane(L,R,voc,inst){let e=0,r=0;for(let i=0;i<L.length;i+=7){const x=(L[i]+R[i])/2,y=voc[i]+inst[i];if(!Number.isFinite(y))return false;e+=x*x;r+=(x-y)*(x-y)}return e>0&&r/e<0.3}
+function sane(L,R,voc,inst){let e=0,r=0;for(let i=0;i<L.length;i+=7){const x=(L[i]+R[i])/2,y=voc[i]+inst[i];if(!Number.isFinite(y))return false;e+=x*x;r+=(x-y)*(x-y)}return e<1e-9||r/e<0.3}
+
+/* separa por tramos de 30 s y guarda cada uno: si se interrumpe, se retoma donde iba */
+const CH=30*44100,OV=2*44100,JOB={k:0,n:1};
+async function sepChunks(p,L,R,job){
+ const n=Math.max(1,Math.ceil((L.length-OV)/CH)),voc=new Float32Array(L.length),inst=new Float32Array(L.length);JOB.n=n;let done=0;
+ for(let k=0;k<n;k++){const s=k*CH,e=Math.min(L.length,s+CH+OV);let c=await getAud(job+':'+k);
+  if(c)done++;else{JOB.k=k;const r=await p.separate(L.slice(s,e),R.slice(s,e)),len=e-s,v=new Float32Array(len),ins=new Float32Array(len);
+   for(let i=0;i<len;i++){v[i]=(r.vocals.left[i]+r.vocals.right[i])/2;ins[i]=(r.drums.left[i]+r.drums.right[i]+r.bass.left[i]+r.bass.right[i]+r.other.left[i]+r.other.right[i])/2}
+   if(!sane(L.subarray(s,e),R.subarray(s,e),v,ins))throw new Error('La separación ha dado un resultado incorrecto en el tramo '+(k+1)+'. No se ha guardado nada.');
+   c={v,i:ins};await putAud(job+':'+k,c)}
+  for(let j=0;j<c.v.length;j++){const g=s+j;if(k>0&&j<OV){const w=j/OV;voc[g]=voc[g]*(1-w)+c.v[j]*w;inst[g]=inst[g]*(1-w)+c.i[j]*w}else{voc[g]=c.v[j];inst[g]=c.i[j]}}}
+ return{voc,inst,n,done};
+}
+const clearJob=(job,n)=>tx('audio','readwrite',s=>{for(let k=0;k<n;k++)s.delete(job+':'+k)});
 
 /* ---------- vistas ---------- */
 let V={v:'home'};
@@ -157,7 +171,7 @@ async function home(){
  const gpu='gpu' in navigator;
  app.innerHTML=`<div class="hero"><h2>Canta encima de tus canciones</h2><p class="lead" style="margin:0">Elige un archivo de tu móvil. La app separa la voz, saca la melodía y la letra, y te puntúa la afinación mientras cantas. Todo se procesa en tu teléfono.</p>${contour(Array.from({length:120},(_,i)=>62+5*Math.sin(i/9)+3*Math.sin(i/3.7)),400,70,'var(--mel)')}</div>
  <label class="btn">Añadir canción<input type="file" id="file" accept="audio/*,.flac,.mp3,.wav,.ogg,.oga,.opus,.m4a,.aac,.webm" hidden></label>
- <p class="lead" style="margin-top:10px">Formatos: FLAC, MP3, WAV, OGG, Opus, M4A/AAC y WebM. ${gpu?'La separación usa la CPU del móvil (4 núcleos).':'La separación usa la CPU del móvil.'}</p>
+ <p class="lead" style="margin-top:10px">Formatos: FLAC, MP3, WAV, OGG, Opus, M4A/AAC y WebM. Si el proceso se corta, vuelve a elegir el mismo archivo y seguirá donde lo dejó. ${gpu?'La separación usa la CPU del móvil (4 núcleos).':'La separación usa la CPU del móvil.'}</p>
  <h3>Tus canciones</h3>${list.length?list.map(m=>`<button class="card song" data-id="${esc(m.id)}"><span><b>${esc(m.name)}</b><small>${mmss(m.dur)} · ${m.lyrics&&m.lyrics.length?'con letra':'sin letra'}</small></span>${contour(m.pitch,96,40,'var(--mel)')}</button>`).join(''):'<p class="lead">Aún no hay canciones. La primera vez se descarga el modelo de separación (unos 170 MB); después queda guardado.</p>'}`;
  $('#file').onchange=e=>{const f=e.target.files[0];if(f)processFile(f)};
  app.querySelectorAll('.song').forEach(b=>b.onclick=()=>{V={v:'song',id:b.dataset.id};render()});
@@ -176,22 +190,18 @@ async function processFile(file){
   const L=buf.getChannelData(0),R=buf.numberOfChannels>1?buf.getChannelData(1):L,dur=buf.duration;
   st('dec','✓',mmss(dur)+' · '+buf.numberOfChannels+' canal(es)');
   let voc,inst;
-  if(MOCK){st('mod','✓','modo prueba');st('sep','✓','modo prueba');voc=L.slice();inst=new Float32Array(L.length)}
+  if(MOCK){st('mod','✓','modo prueba');const z=x=>new Float32Array(x.length),fake={separate:async(l,r)=>{await new Promise(o=>setTimeout(o,300));return{vocals:{left:l,right:r},drums:{left:z(l),right:z(l)},bass:{left:z(l),right:z(l)},other:{left:z(l),right:z(l)}}}};const job='job:'+file.name+':'+file.size,r=await sepChunks(fake,L,R,job);voc=r.voc;inst=r.inst;st('sep','✓',`modo prueba · ${r.n} tramos, ${r.done} ya hechos`);await clearJob(job,r.n)}
   else{
    const modes=['cpu'];
    for(const mode of modes){
     st('mod','…',proc?'Listo':'Cargando el modelo e iniciando el motor (hasta 1–2 minutos)…');
-    const p=await getProc(mode,i=>{const el=(performance.now()-t1)/1000,eta=i.progress>0?el/i.progress-el:0;st('sep','…',`${mode==='gpu'?'GPU':'CPU'} · bloque ${i.currentSegment} de ${i.totalSegments} · quedan ~${mmss(eta)}`,Math.round(i.progress*100))},(g,t)=>st('mod','…',`Descargando ${(g/1048576).toFixed(0)}${t?' de '+(t/1048576).toFixed(0):''} MB`,t?Math.round(g/t*100):null));
-    st('mod','✓',mode==='gpu'?'Listo (GPU)':`Listo (CPU, ${self.crossOriginIsolated?Math.min(4,navigator.hardwareConcurrency||4):1} hilos)`);
-    var t1=performance.now();st('sep','…','Empezando…',0);
-    let r;try{r=await p.separate(L,R)}catch(e){if(mode==='gpu'){st('sep','…','La GPU falló; repitiendo con CPU…');continue}throw e}
+    const p=await getProc(mode,i=>{const g=(JOB.k+i.progress)/JOB.n,el=(performance.now()-JOB.t1)/1000,eta=g>0.02?el/g-el:0;st('sep','…',`Tramo ${JOB.k+1} de ${JOB.n}${eta?' · quedan ~'+mmss(eta):''}`,Math.round(g*100))},(g,t)=>st('mod','…',`Descargando ${(g/1048576).toFixed(0)}${t?' de '+(t/1048576).toFixed(0):''} MB`,t?Math.round(g/t*100):null));
+    st('mod','✓',`Listo (CPU, ${self.crossOriginIsolated?Math.min(4,navigator.hardwareConcurrency||4):1} hilos)`);
+    const t1=performance.now();JOB.t1=t1;st('sep','…','Empezando…',0);
+    const job='job:'+file.name+':'+file.size,r=await sepChunks(p,L,R,job);voc=r.voc;inst=r.inst;
     const secs=(performance.now()-t1)/1000;
-    voc=new Float32Array(L.length);inst=new Float32Array(L.length);
-    for(let i=0;i<L.length;i++){voc[i]=(r.vocals.left[i]+r.vocals.right[i])/2;inst[i]=(r.drums.left[i]+r.drums.right[i]+r.bass.left[i]+r.bass.right[i]+r.other.left[i]+r.other.right[i])/2}
-    if(sane(L,R,voc,inst)){st('sep','✓',`Hecho con ${mode==='gpu'?'GPU':'CPU'} en ${mmss(secs)} (${(secs/dur).toFixed(1)}× la duración)`);break}
-    voc=null;inst=null;
-    if(mode==='gpu'){try{localStorage.setItem('canto-gpu','no')}catch(e){}st('sep','…','La GPU de este móvil da un resultado incorrecto; a partir de ahora se usará la CPU. Repitiendo…');continue}
-    throw new Error('La separación ha dado un resultado incorrecto. No se ha guardado nada.');
+    st('sep','✓',`Hecho en ${mmss(secs)}${r.done?` (${r.done} de ${r.n} tramos ya estaban hechos)`:''}`);
+    await clearJob(job,r.n);break;
    }
    if(!voc)throw new Error('No se pudo separar la voz.');
   }
@@ -223,6 +233,7 @@ async function song(){
  <h3>Pistas</h3><div class="card"><div>Instrumental</div><audio id="ai" controls preload="none"></audio><div style="margin-top:10px">Voz aislada</div><audio id="av" controls preload="none"></audio></div>
  <h3>Letra</h3><div class="card"><div class="row"><select id="lang" aria-label="Idioma de la canción">${LANGS.map(([c,t])=>`<option value="${c}" ${c===(m.lang||'')?'selected':''}>${t}</option>`).join('')}</select><button class="btn ghost" id="tx" style="width:auto;flex:1;min-height:44px">Transcribir letra (beta)</button></div><div class="d" id="txs" style="color:var(--mute);font-size:14px;margin-top:8px">La transcripción es aproximada: el canto se reconoce peor que el habla. Corrige lo que haga falta; cada línea es «minuto:segundo | texto».</div>
  <textarea id="ly" style="margin-top:10px" placeholder="0:12 | Primera línea de la letra">${esc(ly)}</textarea><button class="btn ghost" id="lys" style="margin-top:8px">Guardar letra</button></div>
+ <h3>Pegar la letra y sincronizarla</h3><div class="card"><p class="lead" style="margin:0 0 8px">Pega la letra correcta, una línea por verso y sin tiempos. La app la compara con lo que oye en la voz aislada y coloca cada línea en su momento.</p><textarea id="raw" placeholder="Pega aquí la letra">${esc(m.raw||'')}</textarea><button class="btn" id="sync" style="margin-top:8px">Sincronizar con la canción</button></div>
  <button class="del" id="del" style="margin-top:20px">Borrar canción</button>`;
  const wav=(i16,sr)=>{const b=new ArrayBuffer(44+i16.length*2),d=new DataView(b),w=(o,s)=>[...s].forEach((c,i)=>d.setUint8(o+i,c.charCodeAt(0)));w(0,'RIFF');d.setUint32(4,36+i16.length*2,true);w(8,'WAVE');w(12,'fmt ');d.setUint32(16,16,true);d.setUint16(20,1,true);d.setUint16(22,1,true);d.setUint32(24,sr,true);d.setUint32(28,sr*2,true);d.setUint16(32,2,true);d.setUint16(34,16,true);w(36,'data');d.setUint32(40,i16.length*2,true);new Int16Array(b,44).set(i16);return URL.createObjectURL(new Blob([b],{type:'audio/wav'}))};
  getAud(m.id+':inst').then(a=>{if(a)$('#ai').src=wav(a,32000)});getAud(m.id+':voc').then(a=>{if(a)$('#av').src=wav(a,22050)});
@@ -230,24 +241,65 @@ async function song(){
  $('#lys').onclick=async()=>{m.lyrics=parseLy($('#ly').value);m.lang=$('#lang').value;await putMeta(m);$('#txs').textContent='Letra guardada ('+m.lyrics.length+' líneas).'};
  let arm=0;$('#del').onclick=async()=>{if(!arm){arm=1;$('#del').textContent='Pulsa otra vez para borrarla';return}await delSong(m.id);V={v:'home'};render()};
  $('#tx').onclick=()=>transcribe(m);
+ $('#sync').onclick=()=>syncRaw(m);
 }
 function parseLy(t){return t.split('\n').map(l=>{const k=l.match(/^\s*(\d+):(\d+(?:\.\d+)?)\s*\|\s*(.*)$/);return k?{t:+k[1]*60+ +k[2],x:k[3].trim()}:null}).filter(c=>c&&c.x).sort((a,b)=>a.t-b.t)}
 
 let asr=null;
+async function runASR(m,say){
+ if(m.asr&&m.asr.length&&m.asrLang===$('#lang').value)return m.asr;
+ say('Cargando el modelo de reconocimiento (unos 80–150 MB la primera vez)…');
+ if(!asr){const T=await import('https://cdn.jsdelivr.net/npm/@huggingface/transformers@4.3.2');
+  asr=await T.pipeline('automatic-speech-recognition','onnx-community/whisper-base',{device:'wasm',dtype:'q8',progress_callback:p=>{if(p.status==='progress'&&p.total)say(`Descargando ${p.file}: ${Math.round(p.loaded/p.total*100)} %`)}})}
+ say('Escuchando la voz aislada… (puede tardar varios minutos)');
+ const v=await getAud(m.id+':voc');const [v16]=await resample([toF32(v)],22050,16000);
+ const lang=$('#lang').value,opt={return_timestamps:true,chunk_length_s:30,stride_length_s:5,task:'transcribe'};if(lang)opt.language=lang;
+ const r=await asr(v16,opt);
+ m.asr=(r.chunks||[]).map(c=>({a:(c.timestamp&&c.timestamp[0])||0,b:(c.timestamp&&c.timestamp[1])||((c.timestamp&&c.timestamp[0])||0)+2,x:(c.text||'').trim()})).filter(c=>c.x);
+ m.asrLang=lang;m.lang=lang;await putMeta(m);return m.asr;
+}
 async function transcribe(m){
  const s=$('#txs'),btn=$('#tx');btn.disabled=true;
- try{
-  s.textContent='Cargando el modelo de reconocimiento (unos 80–150 MB la primera vez)…';
-  if(!asr){const T=await import('https://cdn.jsdelivr.net/npm/@huggingface/transformers@4.3.2');const dev='wasm';
-   asr=await T.pipeline('automatic-speech-recognition','onnx-community/whisper-base',{device:dev,dtype:dev==='webgpu'?{encoder_model:'fp32',decoder_model_merged:'q4'}:'q8',progress_callback:p=>{if(p.status==='progress'&&p.total)s.textContent=`Descargando ${p.file}: ${Math.round(p.loaded/p.total*100)} %`}})}
-  s.textContent='Escuchando la voz aislada… (puede tardar varios minutos)';
-  const v=await getAud(m.id+':voc');const [v16]=await resample([toF32(v)],22050,16000);
-  const lang=$('#lang').value,opt={return_timestamps:true,chunk_length_s:30,stride_length_s:5,task:'transcribe'};if(lang)opt.language=lang;
-  const r=await asr(v16,opt);
-  m.lyrics=(r.chunks||[]).map(c=>({t:(c.timestamp&&c.timestamp[0])||0,x:(c.text||'').trim()})).filter(c=>c.x);m.lang=lang;await putMeta(m);
+ try{const ch=await runASR(m,t=>s.textContent=t);
+  m.lyrics=ch.map(c=>({t:c.a,x:c.x}));await putMeta(m);
   $('#ly').value=m.lyrics.map(c=>mmss(c.t)+' | '+c.x).join('\n');s.textContent='Listo. Revisa y corrige la letra; luego pulsa «Guardar letra».';
  }catch(e){s.innerHTML='<span class="err">No se pudo transcribir: '+esc(e&&e.message||e)+'</span>'}
  btn.disabled=false;
+}
+/* palabras normalizadas; en japonés/chino cada carácter cuenta como palabra */
+const CJK=/[぀-ヿ㐀-鿿]/;
+function words(t){const n=t.toLowerCase().normalize('NFD').replace(/[̀-ًͯ-ْ]/g,'').replace(/[^\p{L}\p{N}\s]/gu,' ');
+ return n.split(/\s+/).filter(Boolean).flatMap(w=>CJK.test(w)?[...w]:[w])}
+function lev(a,b){if(a===b)return 0;const d=[...Array(b.length+1).keys()];for(let i=1;i<=a.length;i++){let pr=d[0];d[0]=i;for(let j=1;j<=b.length;j++){const t=d[j];d[j]=Math.min(d[j]+1,d[j-1]+1,pr+(a[i-1]===b[j-1]?0:1));pr=t}}return d[b.length]}
+const simW=(a,b)=>a===b||(a.length>3&&b.length>3&&lev(a,b)/Math.max(a.length,b.length)<=0.34);
+function alignLines(lines,asrCh){
+ /* palabras transcritas con un tiempo repartido dentro de su frase */
+ const T=[];asrCh.forEach(c=>{const ws=words(c.x);ws.forEach((w,i)=>T.push({w,t:c.a+(c.b-c.a)*i/Math.max(1,ws.length)}))});
+ const L=[];lines.forEach((ln,li)=>words(ln).forEach((w,k)=>L.push({w,li,first:k===0})));
+ const n=L.length,m=T.length;if(!n||!m)return null;
+ const S=Array.from({length:n+1},()=>new Float32Array(m+1)),B=Array.from({length:n+1},()=>new Uint8Array(m+1));
+ for(let i=1;i<=n;i++){S[i][0]=-i*0.5;B[i][0]=1}for(let j=1;j<=m;j++){S[0][j]=0;B[0][j]=2}
+ for(let i=1;i<=n;i++)for(let j=1;j<=m;j++){const d=S[i-1][j-1]+(simW(L[i-1].w,T[j-1].w)?2:-0.6),u=S[i-1][j]-0.5,l=S[i][j-1]-0.3;
+  if(d>=u&&d>=l){S[i][j]=d;B[i][j]=0}else if(u>=l){S[i][j]=u;B[i][j]=1}else{S[i][j]=l;B[i][j]=2}}
+ const tm=new Array(n).fill(null);let i=n,j=m;
+ while(i>0&&j>0){if(B[i][j]===0){if(simW(L[i-1].w,T[j-1].w))tm[i-1]=T[j-1].t;i--;j--}else if(B[i][j]===1)i--;else j--}
+ /* rellena por interpolación los que no casaron */
+ const known=tm.map((t,k)=>t!=null?k:-1).filter(k=>k>=0);if(!known.length)return null;
+ for(let k=0;k<n;k++)if(tm[k]==null){const a=known.filter(x=>x<k).pop(),b=known.find(x=>x>k);
+  tm[k]=a==null?tm[b]-(b-k)*0.35:b==null?tm[a]+(k-a)*0.35:tm[a]+(tm[b]-tm[a])*(k-a)/(b-a)}
+ const out=[];let last=0;lines.forEach((ln,li)=>{const k=L.findIndex(x=>x.li===li);let t=k>=0?tm[k]:last;t=Math.max(last,Math.max(0,t));out.push({t:+t.toFixed(2),x:ln});last=t});
+ return {lines:out,hit:tm.filter((_,k)=>known.includes(k)).length/n};
+}
+async function syncRaw(m){
+ const s=$('#txs'),btn=$('#sync'),raw=$('#raw').value;const lines=raw.split('\n').map(x=>x.trim()).filter(Boolean);
+ if(!lines.length){s.textContent='Pega primero la letra.';return}
+ btn.disabled=true;m.raw=raw;await putMeta(m);
+ try{const ch=await runASR(m,t=>{s.textContent=t;btn.textContent=t.length<40?t:'Trabajando…'});
+  const r=alignLines(lines,ch);if(!r)throw new Error('No se reconoció suficiente voz para sincronizar.');
+  m.lyrics=r.lines;await putMeta(m);$('#ly').value=m.lyrics.map(c=>mmss(c.t)+' | '+c.x).join('\n');
+  s.textContent=`Sincronizada: ${Math.round(r.hit*100)} % de las palabras se han encontrado en la canción. ${r.hit<0.4?'Es poco: revisa los tiempos o elige el idioma correcto y repite.':'Puedes retocar los tiempos arriba si alguna línea entra antes o después.'}`;
+ }catch(e){s.innerHTML='<span class="err">'+esc(e&&e.message||e)+'</span>'}
+ btn.disabled=false;btn.textContent='Sincronizar con la canción';
 }
 
 /* ---------- práctica ---------- */
@@ -262,6 +314,8 @@ async function practice(){
  <button class="btn" id="play" style="margin-top:12px">Empezar</button>
  <div class="ctl"><label>Instrumental<input type="range" id="gi" min="0" max="1" step="0.05" value="${saved.gi??0.9}"></label><label>Voz guía<input type="range" id="gv" min="0" max="1" step="0.05" value="${saved.gv??0.3}"></label>
  <label>Empezar en<input type="range" id="pos" min="0" max="${Math.floor(m.dur)}" step="1" value="0"></label><label>Retardo del micro: <span id="lagv">${saved.lag??120} ms</span><input type="range" id="lag" min="0" max="400" step="10" value="${saved.lag??120}"></label></div>
+ <div class="ctl"><button class="btn ghost" id="la">Inicio del bucle</button><button class="btn ghost" id="lb">Fin del bucle</button></div><button class="btn ghost" id="lx" style="margin-top:10px" hidden>Quitar bucle</button>
+ <button class="btn ghost" id="cal" style="margin-top:10px">Calibrar el retardo</button>
  <label class="chk"><input type="checkbox" id="oct" ${saved.oct!==false?'checked':''}> Ignorar la octava (para cantar canciones de otro registro)</label>
  <p class="note">Usa auriculares con cable: si el micro oye la canción, la puntuación se estropea. Con Bluetooth, sube el retardo hasta que tus puntos encajen con la línea.</p>`;
  const keep=()=>localStorage.setItem('canto-set',JSON.stringify({gi:+$('#gi').value,gv:+$('#gv').value,lag:+$('#lag').value,oct:$('#oct').checked}));
@@ -269,8 +323,32 @@ async function practice(){
  $('#lag').oninput=()=>{$('#lagv').textContent=$('#lag').value+' ms';keep()};$('#oct').onchange=keep;
  $('#play').onclick=async()=>{if(P&&P.on){pause();return}await play(m,+$('#pos').value)};
  drawStatic(m);
+ $('#la').onclick=()=>setLoop('a',m);$('#lb').onclick=()=>setLoop('b',m);$('#lx').onclick=()=>{LP=null;loopUI()};$('#cal').onclick=()=>calibrate(m);LP=null;loopUI();
 }
-function pause(){if(!P)return;const t=P.now();try{P.src.stop()}catch(e){}P.on=false;P.offset=t;$('#pos').value=Math.floor(t);$('#play').textContent='Seguir'}
+let LP=null;
+function loopUI(){const x=$('#lx');if(!x)return;x.hidden=!LP;if(LP)x.textContent=`Quitar bucle (${mmss(LP.a)}–${LP.b!=null?mmss(LP.b):'…'})`;$('#la').textContent=LP?'Inicio: '+mmss(LP.a):'Inicio del bucle';$('#lb').textContent=LP&&LP.b!=null?'Fin: '+mmss(LP.b):'Fin del bucle'}
+function setLoop(k,m){const t=P?P.now():+$('#pos').value;
+ if(k==='a')LP={a:Math.max(0,t-0.3),b:LP&&LP.b!=null&&LP.b>t+1?LP.b:null};
+ else{if(!LP)LP={a:Math.max(0,t-10),b:null};LP.b=t>LP.a+1?t:LP.a+5}
+ loopUI()}
+async function jumpTo(m,t){if(P&&P.on){try{P.src.stop()}catch(e){}P.on=false}await play(m,t)}
+async function calibrate(m){
+ const b=$('#cal');if(P&&P.on)pause();
+ b.disabled=true;b.textContent='Con los auriculares puestos, di «ta» a la vez que cada clic…';
+ let ac,stream;try{ac=new AudioContext();stream=await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:false,noiseSuppression:false,autoGainControl:false}})}catch(e){b.textContent='Sin permiso de micrófono';b.disabled=false;return}
+ const an=ac.createAnalyser();an.fftSize=512;ac.createMediaStreamSource(stream).connect(an);const buf=new Float32Array(512);
+ const t0=ac.currentTime+1,clicks=[];for(let k=0;k<8;k++){const t=t0+k*0.9;clicks.push(t);const o=ac.createOscillator(),g=ac.createGain();o.frequency.value=1500;g.gain.setValueAtTime(0.6,t);g.gain.exponentialRampToValueAtTime(0.001,t+0.06);o.connect(g).connect(ac.destination);o.start(t);o.stop(t+0.08)}
+ const on=[];let quiet=0,base=1e-5;
+ await new Promise(ok=>{const f=()=>{an.getFloatTimeDomainData(buf);let e=0;for(const x of buf)e+=x*x;e/=512;const now=ac.currentTime;
+   if(now<t0-0.2)base=Math.max(base*0.9+e*0.1,1e-6);else if(e>base*30&&quiet>0.15){on.push(now);quiet=0}else quiet+=1/60;
+   if(now>t0+8*0.9+0.6)ok();else requestAnimationFrame(f)};f()});
+ stream.getTracks().forEach(t=>t.stop());ac.close();
+ const d=on.map(t=>{const c=clicks.reduce((a,c)=>Math.abs(t-c)<Math.abs(t-a)?c:a);return (t-c)*1000}).filter(x=>x>-100&&x<700).sort((a,b)=>a-b);
+ if(d.length<4){b.textContent='No se oyeron bastantes «ta». Vuelve a intentarlo';b.disabled=false;return}
+ const ms=Math.max(0,Math.min(400,Math.round(d[d.length>>1]/10)*10));$('#lag').value=ms;$('#lagv').textContent=ms+' ms';
+ localStorage.setItem('canto-set',JSON.stringify({gi:+$('#gi').value,gv:+$('#gv').value,lag:ms,oct:$('#oct').checked}));
+ b.textContent=`Retardo calibrado: ${ms} ms (repetir)`;b.disabled=false}
+function pause(){if(!P)return;const t=P.now();try{P.src.stop()}catch(e){}P.on=false;P.offset=t;$('#pos').value=Math.floor(t);$('#play').textContent='Seguir';report()}
 async function play(m,from){
  if(!P){
   const ac=new AudioContext();let stream;
@@ -280,7 +358,7 @@ async function play(m,from){
   const gi=ac.createGain(),gv=ac.createGain();gi.gain.value=+$('#gi').value;gv.gain.value=+$('#gv').value;gi.connect(ac.destination);gv.connect(ac.destination);
   const an=ac.createAnalyser();an.fftSize=2048;ac.createMediaStreamSource(stream).connect(an);
   const D=await pitchy();
-  P={ac,stream,gi,gv,an,bi:mk(ai,32000),bv:mk(av,22050),det:D.forFloat32Array(2048),buf:new Float32Array(2048),you:[],hits:0,tot:0,m};
+  P={ac,stream,gi,gv,an,bi:mk(ai,32000),bv:mk(av,22050),det:D.forFloat32Array(2048),buf:new Float32Array(2048),you:[],hits:0,tot:0,m,sec:[]};
   P.now=()=>P.on?P.offset+(P.ac.currentTime-P.t0):P.offset;
  }
  if(P.ac.state==='suspended')await P.ac.resume();
@@ -290,7 +368,14 @@ async function play(m,from){
  si.onended=()=>{if(P&&P.on&&P.now()>=m.dur-0.2){P.on=false;P.offset=0;$('#play').textContent='Repetir';finish()}};
  cancelAnimationFrame(P.raf);loop();
 }
-function finish(){const s=P.tot?Math.round(P.hits/P.tot*100):0;$('#lyr').innerHTML=`Resultado: ${s} % de notas afinadas<small>${s>=80?'Muy bien afinado':s>=55?'Vas bien: repite las partes difíciles con la voz guía más alta':'Sube la voz guía y canta con ella primero'}</small>`}
+function finish(){const s=P.tot?Math.round(P.hits/P.tot*100):0;$('#lyr').innerHTML=`Resultado: ${s} % de notas afinadas<small>${s>=80?'Muy bien afinado':s>=55?'Vas bien: repite las partes difíciles con la voz guía más alta':'Sube la voz guía y canta con ella primero'}</small>`;report()}
+function report(){
+ const m=P.m,rows=P.sec.map((S,k)=>S&&S.n>25?{k,p:Math.round(S.h/S.n*100),c:S.dn?Math.round(S.d/S.dn):0}:null).filter(Boolean);
+ const old=$('#rep');if(old)old.remove();if(!rows.length)return;
+ const worst=[...rows].sort((a,b)=>a.p-b.p).slice(0,3).map(r=>r.k);
+ $('#play').insertAdjacentHTML('beforebegin',`<div class="card" id="rep"><b>Por tramos de 10 s</b>${rows.map(r=>`<div class="row" style="padding:6px 0;border-bottom:1px solid var(--line)"><span>${mmss(r.k*10)}–${mmss(Math.min(m.dur,r.k*10+10))}</span><span style="color:${r.p>=70?'var(--hit)':r.p>=45?'var(--you)':'var(--bad)'}">${r.p} %</span><span class="d" style="color:var(--mute);font-size:13px">${Math.abs(r.c)<15?'centrado':r.c>0?'tiendes a subir':'tiendes a bajar'}</span>${worst.includes(r.k)?`<button class="btn ghost" style="width:auto;min-height:40px;padding:6px 12px" data-k="${r.k}">Repetir tramo</button>`:''}</div>`).join('')}</div>`);
+ $('#rep').querySelectorAll('[data-k]').forEach(b=>b.onclick=()=>{const k=+b.dataset.k;LP={a:k*10,b:Math.min(m.dur,k*10+10)};loopUI();jumpTo(m,LP.a)});
+}
 const tAt=(m,t)=>{const i=Math.round(t*50);return i>=0&&i<m.pitch.length?m.pitch[i]:null};
 function range(m){const v=m.pitch.filter(x=>x!=null);if(!v.length)return[48,72];const s=[...v].sort((a,b)=>a-b);return[s[Math.floor(s.length*.02)]-4,s[Math.floor(s.length*.98)]+4]}
 function drawStatic(m){draw(m,0,[])}
@@ -299,6 +384,7 @@ function draw(m,now,you){
  const g=cv.getContext('2d');g.setTransform(dp,0,0,dp,0,0);g.clearRect(0,0,W,H);
  const[lo,hi]=m._r||(m._r=range(m)),span=8,x0=W*0.3,X=t=>x0+(t-now)/span*W,Y=v=>H-12-(v-lo)/(hi-lo)*(H-24);
  g.strokeStyle='#2a2238';g.lineWidth=1;for(let n=Math.ceil(lo);n<=hi;n++){if(n%12===0||n%12===7){g.beginPath();g.moveTo(0,Y(n));g.lineTo(W,Y(n));g.stroke()}}
+ if(LP){const a=X(LP.a),b2=LP.b!=null?X(LP.b):W;g.fillStyle='rgba(67,224,162,.07)';g.fillRect(a,0,b2-a,H)}
  g.strokeStyle='#ff4fa3';g.lineWidth=5;g.lineCap='round';g.shadowColor='#ff4fa3';g.shadowBlur=8;g.beginPath();let pen=0;
  for(let t=now-span*0.3;t<now+span*0.7;t+=0.02){const v=tAt(m,t);if(v==null){pen=0;continue}const x=X(t),y=Y(v);pen?g.lineTo(x,y):g.moveTo(x,y);pen=1}
  g.stroke();g.shadowBlur=0;
@@ -312,7 +398,8 @@ function loop(){
  if(P.on&&e/256>8e-6){const[f,c]=P.det.findPitch(P.buf,P.ac.sampleRate);if(c>0.75&&f>60&&f<1200){let v=69+12*Math.log2(f/440);P.sm=(P.sm||[]).concat(v).slice(-3);v=[...P.sm].sort((a,b)=>a-b)[P.sm.length>>1];const tg=tAt(m,tt);let h=false;
    if(tg!=null){let d=(v-tg)*100;if($('#oct').checked){d=((d%1200)+1800)%1200-600;v=tg+d/100}h=Math.abs(d)<50}
    P.you.push({t:tt,v,h});if(P.you.length>2000)P.you.splice(0,500)}}
- if(P.on){const tg=tAt(m,tt);if(tg!=null){P.tot++;const last=P.you[P.you.length-1];if(last&&last.t===tt&&last.h)P.hits++}}
+ if(P.on){const tg=tAt(m,tt);if(tg!=null){P.tot++;const last=P.you[P.you.length-1],k=Math.floor(tt/10),S=P.sec[k]||(P.sec[k]={h:0,n:0,d:0,dn:0});S.n++;if(last&&last.t===tt){if(last.h){P.hits++;S.h++}S.d+=(last.v-tg)*100;S.dn++}}}
+ if(P.on&&LP&&LP.b!=null&&now>=LP.b){jumpTo(m,LP.a);return}
  $('#sc').textContent=P.tot?Math.round(P.hits/P.tot*100)+' %':'–';$('#tm').textContent=mmss(now)+' / '+mmss(m.dur);
  const L=m.lyrics||[];let k=-1;for(let i=0;i<L.length;i++){if(L[i].t<=now)k=i;else break}
  const ly=$('#lyr');if(ly&&P.on){const cur=k>=0?L[k].x:'',nx=L[k+1]?L[k+1].x:'';const h=esc(cur)+(nx?`<small>${esc(nx)}</small>`:'');if(ly.dataset.h!==h){ly.innerHTML=h;ly.dataset.h=h}}
